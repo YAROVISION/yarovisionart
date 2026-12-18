@@ -1,0 +1,1442 @@
+"""Multi-engine AssistantService orchestration."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import logging
+import os
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from fastapi import Request
+from fastapi.sse import ServerSentEvent
+
+from lib.agent.agent_profile import agent_profile_dir
+from lib.agent.permissions import DEFAULT_PERMISSION_MODE, resolve_effective_permission_mode
+from lib.agent.profile_frontmatter import FrontmatterError, parse_profile_metadata
+from lib.agent.profile_manifest import VALID_CONTENT_MODES
+from lib.agent.session_config import (
+    AgentSessionConfig,
+    MissingAgentConnectionError,
+    evaluate_agent_model_capability,
+    resolve_agent_session_defaults,
+    resolve_switch_target,
+)
+from lib.config.repository import SystemSettingRepository
+from lib.db.repositories.agent_connection_repo import AgentConnectionRepository
+from lib.db.repositories.wakeup_delivery_repo import WakeupDeliveryRepository
+from lib.generation.generation_queue import get_generation_queue
+from lib.i18n import DEFAULT_LOCALE
+from lib.infra.data_root_layout import DataRootLayout
+from lib.project.project_manager import ProjectManager
+from server.agent_runtime.driver import (
+    ApprovalResolution,
+    DriverRegistry,
+    EngineAccountMismatchError,
+)
+from server.agent_runtime.event_log import (
+    EventLogService,
+    EventLogStore,
+    build_failure_entry,
+    build_user_entry,
+)
+from server.agent_runtime.keyed_locks import KeyedLocks
+from server.agent_runtime.models import (
+    ContextUsageSnapshot,
+    Heartbeat,
+    LiveMessage,
+    SessionMeta,
+    SessionStatus,
+    SubscriptionReady,
+    WithdrawalIntent,
+)
+from server.agent_runtime.session_branch import (
+    BranchAnchorError,
+    BranchedSession,
+    SessionBranchError,
+    SessionBranchService,
+)
+from server.agent_runtime.session_manager import (
+    SessionArchivedError,
+    SessionBusyError,
+    SessionManager,
+)
+from server.agent_runtime.session_store import SessionMetaStore
+from server.agent_runtime.wakeup_delivery import (
+    WakeupBlockedError,
+    WakeupDeliveryCoordinator,
+    WakeupDeliveryEnvelope,
+    WakeupDispatchOutcome,
+    wakeup_client_key,
+)
+
+if TYPE_CHECKING:
+    from lib.db.models.agent_connection import AgentConnection
+    from server.routers.assistant import ImageAttachment
+
+logger = logging.getLogger(__name__)
+
+
+class MessageRewriteError(RuntimeError):
+    """Message rewrite cannot proceed."""
+
+
+class RewriteAnchorError(MessageRewriteError):
+    """Anchor is not a forkable user message of the session."""
+
+
+class PendingQuestionError(MessageRewriteError):
+    """Session has pending questions."""
+
+
+class QueuedMessagesPendingError(MessageRewriteError):
+    """Session has queued messages not yet accepted into the conversation."""
+
+
+class SessionSupersededError(MessageRewriteError):
+    """Session has already been superseded by a newer branch."""
+
+
+class RewriteUnavailableError(MessageRewriteError):
+    """Engine does not support native fork/rewrite for this session."""
+
+
+class InterruptSettleTimeoutError(MessageRewriteError):
+    """Timed out waiting for a running turn to settle after interrupt."""
+
+
+class AssistantService:
+    def __init__(
+        self,
+        project_root: Path,
+        *,
+        data_root: Path | None = None,
+        drivers: DriverRegistry | None = None,
+        meta_store: SessionMetaStore | None = None,
+        event_log_store: EventLogStore | None = None,
+        admission_locks: KeyedLocks | None = None,
+    ) -> None:
+        self.project_root = Path(project_root)
+        self.layout = DataRootLayout(data_root) if data_root is not None else DataRootLayout.current()
+        self.data_root = self.layout.root
+
+        self.pm = ProjectManager(self.data_root)
+        self.meta_store = meta_store or SessionMetaStore()
+        self.event_log_store = event_log_store or EventLogStore()
+        self.session_manager = SessionManager(
+            project_root=self.project_root,
+            meta_store=self.meta_store,
+            data_root=self.data_root,
+            event_log_store=self.event_log_store,
+            drivers=drivers,
+        )
+        self.event_log = EventLogService(self.event_log_store)
+        self.session_branch = SessionBranchService(
+            meta_store=self.meta_store,
+            event_log=self.event_log,
+        )
+        self._startup_lock = asyncio.Lock()
+        self._startup_done = False
+        self._new_session_client_keys: OrderedDict[str, str] = OrderedDict()
+        self._new_session_client_keys_max = 256
+        self._new_session_locks = KeyedLocks()
+        self._rewrite_locks = KeyedLocks()
+        self._admission_locks = admission_locks if admission_locks is not None else KeyedLocks()
+        self.wakeup_coordinator = WakeupDeliveryCoordinator(
+            queue=get_generation_queue(),
+            meta_store=self.meta_store,
+            session_locks=self._admission_locks,
+            event_log_store=self.event_log_store,
+            dispatcher=self._DriverWakeupDispatcher(self),
+            session_factory=self._db_session_factory(),
+            projects=self.pm,
+            on_presented=self.session_manager.broadcast_external_entry,
+            receipt_checker=self.session_manager,
+            held_by_engine=self.session_manager.holds_queued_message,
+        )
+        self.session_manager.set_wakeup_reconcile_listener(self.wakeup_coordinator.schedule_session_reconcile)
+        self.stream_heartbeat_seconds = int(os.environ.get("ASSISTANT_STREAM_HEARTBEAT_SECONDS", "20"))
+
+    class _DriverWakeupDispatcher:
+        """Driver-backed wakeup dispatcher honoring explicit engine receipts & pre-dispatch blocks."""
+
+        def __init__(self, service: AssistantService) -> None:
+            self._service = service
+
+        async def dispatch_wakeup(self, envelope: WakeupDeliveryEnvelope) -> WakeupDispatchOutcome:
+            meta = await self._service.meta_store.get(envelope.origin_session_id)
+            if meta is None:
+                raise WakeupBlockedError("session_deleted")
+            if meta.superseded_by is not None:
+                raise WakeupBlockedError("session_superseded")
+            if meta.archived_readonly:
+                raise WakeupBlockedError("session_archived")
+            if meta.project_name != envelope.project_name:
+                raise WakeupBlockedError("project_mismatch")
+
+            meta = await self._service._ensure_session_config_initialized(meta)
+            try:
+                await self._service._require_session_connection_exists(meta)
+            except MissingAgentConnectionError as exc:
+                raise WakeupBlockedError("connection_deleted", str(exc)) from exc
+
+            try:
+                receipt = await self._service.session_manager.send_wakeup_message(
+                    envelope.origin_session_id,
+                    envelope.summary_text,
+                    meta=meta,
+                    locale=DEFAULT_LOCALE,
+                    user_entry=self._service._build_user_log_entry(envelope.summary_text),
+                    client_key=wakeup_client_key(envelope.delivery_id),
+                )
+            except MissingAgentConnectionError as exc:
+                raise WakeupBlockedError("connection_deleted", str(exc)) from exc
+            except EngineAccountMismatchError as exc:
+                raise WakeupBlockedError("account_changed", str(exc)) from exc
+            except SessionArchivedError as exc:
+                raise WakeupBlockedError("session_archived", str(exc)) from exc
+
+            if receipt.accepted_by_engine:
+                return "acknowledged"
+            return "queued_unconfirmed"
+
+    async def startup(self) -> None:
+        if self._startup_done:
+            return
+        async with self._startup_lock:
+            if self._startup_done:
+                return
+            await self._interrupt_stale_running_sessions()
+            self.wakeup_coordinator.attach(global_queue=True)
+            try:
+                await self.wakeup_coordinator.reconcile_on_startup()
+            except Exception:
+                logger.warning("启动期对账未消费唤醒投递失败（不阻塞启动）", exc_info=True)
+            self._startup_done = True
+
+    async def _interrupt_stale_running_sessions(self) -> None:
+        interrupted_count = await self.meta_store.interrupt_running_sessions()
+        if interrupted_count > 0:
+            logger.warning("服务启动时中断遗留运行中会话 count=%s", interrupted_count)
+
+    def _db_session_factory(self):
+        return getattr(self.meta_store, "_session_factory", None)
+
+    async def _ensure_session_config_initialized(self, meta: SessionMeta) -> SessionMeta:
+        if meta.archived_readonly:
+            return meta
+        if meta.connection_id is not None or meta.model is not None or meta.reasoning_effort is not None:
+            return meta
+        factory = self._db_session_factory()
+        if factory is None:
+            return meta
+        resident = self.session_manager.sessions.get(meta.id)
+        if resident is not None and (
+            resident.status == "running"
+            or resident.queued_messages
+            or resident.pending_questions
+            or resident.pending_approvals
+        ):
+            return meta
+        async with factory() as db:
+            defaults, _cap, conn = await resolve_agent_session_defaults(db)
+        if defaults.is_uninitialized:
+            return meta
+        engine_kind = conn.engine_kind if conn is not None else meta.engine_kind
+        updated = await self.meta_store.update_config(
+            meta.id,
+            connection_id=defaults.connection_id,
+            model=defaults.model,
+            reasoning_effort=defaults.reasoning_effort,
+            engine_kind=engine_kind,
+            clear_context_usage=True,
+            only_if_uninitialized=True,
+        )
+        if not updated:
+            return await self.meta_store.get(meta.id) or meta
+        return meta.model_copy(
+            update={
+                "connection_id": defaults.connection_id,
+                "model": defaults.model,
+                "reasoning_effort": defaults.reasoning_effort,
+                "engine_kind": engine_kind,
+                "context_usage": None,
+            }
+        )
+
+    async def _require_session_connection_exists(self, meta: SessionMeta) -> None:
+        if meta.archived_readonly:
+            raise SessionArchivedError(meta.id)
+        if meta.connection_id is None:
+            return
+        factory = self._db_session_factory()
+        if factory is None:
+            return
+        async with factory() as db:
+            conn = await AgentConnectionRepository(db).get(meta.connection_id)
+        if conn is None:
+            raise MissingAgentConnectionError(meta.connection_id)
+
+    @staticmethod
+    def _account_changed(meta: SessionMeta, conn: AgentConnection | None) -> bool:
+        return (
+            not meta.archived_readonly
+            and bool(meta.account_ref)
+            and conn is not None
+            and conn.auth_mode == "subscription"
+            and bool(conn.account_ref)
+            and conn.account_ref != meta.account_ref
+        )
+
+    async def _enrich_sessions(self, sessions: list[SessionMeta]) -> list[SessionMeta]:
+        if not sessions:
+            return sessions
+        factory = self._db_session_factory()
+        if factory is None:
+            return sessions
+        async with factory() as db:
+            conns = {c.id: c for c in await AgentConnectionRepository(db).list_for_user()}
+            settings = await SystemSettingRepository(db).get_all()
+
+        enriched: list[SessionMeta] = []
+        for meta in sessions:
+            conn = conns.get(meta.connection_id) if meta.connection_id is not None else None
+            missing = (not meta.archived_readonly) and meta.connection_id is not None and conn is None
+            account_changed = self._account_changed(meta, conn)
+            driver = self.session_manager.drivers.get(conn.engine_kind if conn is not None else meta.engine_kind)
+            capabilities = driver.capabilities if driver is not None else None
+            cap = evaluate_agent_model_capability(None if missing else conn, None if missing else meta.model, settings)
+            enriched.append(
+                meta.model_copy(
+                    update={
+                        "connection_missing": missing,
+                        "account_changed": account_changed,
+                        "capabilities": capabilities,
+                        "reasoning_efforts_known": False if missing else cap.reasoning_efforts_known,
+                        "allowed_reasoning_efforts": list(cap.allowed_reasoning_efforts),
+                        "hide_reasoning_effort": False if missing else cap.hide_reasoning_effort,
+                    }
+                )
+            )
+        return enriched
+
+    async def list_sessions(
+        self,
+        project_name: str | None = None,
+        status: SessionStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[SessionMeta]:
+        sessions = await self.meta_store.list(project_name=project_name, status=status, limit=limit, offset=offset)
+        updated: list[SessionMeta] = []
+        for meta in sessions:
+            resident = self.session_manager.sessions.get(meta.id)
+            if resident is not None:
+                meta = meta.model_copy(update={"status": resident.status})
+            updated.append(meta)
+        return await self._enrich_sessions(updated)
+
+    async def get_session(self, session_id: str) -> SessionMeta | None:
+        meta = await self.meta_store.get(session_id)
+        if meta is None:
+            return None
+        if (
+            not meta.archived_readonly
+            and meta.connection_id is None
+            and meta.model is None
+            and meta.reasoning_effort is None
+        ):
+            async with self._admission_locks.lock_for(session_id):
+                meta = await self.meta_store.get(session_id)
+                if meta is None:
+                    return None
+                meta = await self._ensure_session_config_initialized(meta)
+        if session_id in self.session_manager.sessions:
+            managed = self.session_manager.sessions[session_id]
+            meta = meta.model_copy(update={"status": managed.status})
+        return (await self._enrich_sessions([meta]))[0]
+
+    async def delete_session(self, session_id: str) -> bool:
+        async with self._admission_locks.lock_for(session_id):
+            return await self._delete_session_locked(session_id)
+
+    async def _delete_session_locked(self, session_id: str) -> bool:
+        if session_id in self.session_manager.sessions:
+            await self.session_manager.close_session(session_id, reason="session deleted")
+        try:
+            await self.event_log_store.delete_session(session_id)
+        except Exception:
+            logger.warning("删除会话事件日志失败 session_id=%s", session_id, exc_info=True)
+        deleted = await self.meta_store.delete(session_id)
+        await self._suppress_session_wakeups(session_id, reason="session_deleted")
+        self.session_manager.forget_config_revision(session_id)
+        return deleted
+
+    async def _suppress_session_wakeups(self, session_id: str, *, reason: str) -> None:
+        factory = self._db_session_factory()
+        if factory is None:
+            return
+        try:
+            async with factory() as db:
+                await WakeupDeliveryRepository(db).suppress_for_session(session_id, reason=reason)
+        except Exception:
+            logger.warning("抑制会话唤醒投递失败 session_id=%s reason=%s", session_id, reason, exc_info=True)
+
+    def _prepare_content(
+        self,
+        content: str,
+        images: list[ImageAttachment] | None = None,
+    ) -> str | list[dict[str, Any]]:
+        text = content.strip()
+        if not text and not images:
+            raise ValueError("消息内容不能为空")
+        if not images:
+            return text
+        blocks: list[dict[str, Any]] = [self._image_block(img) for img in images]
+        if text:
+            blocks.append({"type": "text", "text": text})
+        return blocks
+
+    @staticmethod
+    def _build_user_log_entry(content: str | list[dict[str, Any]]) -> dict[str, Any]:
+        return build_user_entry([{"type": "text", "text": content}] if isinstance(content, str) else content)
+
+    async def send_or_create(
+        self,
+        project_name: str,
+        content: str,
+        *,
+        session_id: str | None = None,
+        images: list[ImageAttachment] | None = None,
+        locale: str = DEFAULT_LOCALE,
+        client_key: str | None = None,
+        connection_id_provided: bool = False,
+        connection_id: int | None = None,
+        model_provided: bool = False,
+        model: str | None = None,
+        reasoning_effort_provided: bool = False,
+        reasoning_effort: str | None = None,
+        permission_mode_provided: bool = False,
+        permission_mode: str | None = None,
+    ) -> dict[str, Any]:
+        await asyncio.to_thread(self.pm.get_project_path, project_name)
+
+        if session_id:
+            async with self._admission_locks.lock_for(session_id):
+                meta = await self.meta_store.get(session_id)
+                if meta is None or meta.project_name != project_name:
+                    raise FileNotFoundError(f"session not found: {session_id}")
+                if meta.archived_readonly:
+                    raise SessionArchivedError(session_id)
+                if meta.superseded_by is not None:
+                    raise SessionSupersededError(
+                        f"session {session_id} has already been superseded by {meta.superseded_by}"
+                    )
+                if client_key is not None:
+                    existing_accepted = await self.session_manager.find_accepted_message(session_id, client_key)
+                    if existing_accepted is not None:
+                        return self._accepted_response(session_id, existing_accepted)
+                meta = await self._ensure_session_config_initialized(meta)
+                await self._require_session_connection_exists(meta)
+                prompt = self._prepare_content(content, images)
+                accepted = await self.session_manager.send_message(
+                    session_id,
+                    prompt,
+                    meta=meta,
+                    locale=locale,
+                    user_entry=self._build_user_log_entry(prompt),
+                    client_key=client_key,
+                )
+            return self._accepted_response(session_id, accepted)
+
+        if not client_key:
+            return await self._create_new_session(
+                project_name,
+                content,
+                images,
+                locale,
+                client_key,
+                connection_id_provided=connection_id_provided,
+                connection_id=connection_id,
+                model_provided=model_provided,
+                model=model,
+                reasoning_effort_provided=reasoning_effort_provided,
+                reasoning_effort=reasoning_effort,
+                permission_mode_provided=permission_mode_provided,
+                permission_mode=permission_mode,
+            )
+
+        existing = await self._find_accepted_new_session(client_key, project_name)
+        if existing is not None:
+            return existing
+
+        lock = self._new_session_locks.lock_for(client_key)
+        async with lock:
+            existing = await self._find_accepted_new_session(client_key, project_name)
+            if existing is not None:
+                return existing
+            result = await self._create_new_session(
+                project_name,
+                content,
+                images,
+                locale,
+                client_key,
+                connection_id_provided=connection_id_provided,
+                connection_id=connection_id,
+                model_provided=model_provided,
+                model=model,
+                reasoning_effort_provided=reasoning_effort_provided,
+                reasoning_effort=reasoning_effort,
+                permission_mode_provided=permission_mode_provided,
+                permission_mode=permission_mode,
+            )
+            self._record_new_session_client_key(client_key, result["session_id"])
+            return result
+
+    async def _find_accepted_new_session(self, client_key: str, project_name: str) -> dict[str, Any] | None:
+        mapped_session_id = self._new_session_client_keys.get(client_key)
+        if mapped_session_id is not None:
+            entry = await self.event_log_store.find_by_client_key(mapped_session_id, client_key)
+            if entry is None:
+                if self._new_session_client_keys.get(client_key) == mapped_session_id:
+                    self._new_session_client_keys.pop(client_key, None)
+            elif await self._new_session_matches_project(mapped_session_id, project_name):
+                self._record_new_session_client_key(client_key, mapped_session_id)
+                return {"status": "accepted", "session_id": mapped_session_id, "entry": entry, "queued_message": None}
+        recovered = await self.event_log_store.find_new_session_by_client_key(client_key)
+        if recovered is None:
+            return None
+        session_id, entry = recovered
+        if not await self._new_session_matches_project(session_id, project_name):
+            return None
+        if self._new_session_client_keys.get(client_key) in (None, session_id):
+            self._record_new_session_client_key(client_key, session_id)
+        return {"status": "accepted", "session_id": session_id, "entry": entry, "queued_message": None}
+
+    async def _new_session_matches_project(self, session_id: str, project_name: str) -> bool:
+        meta = await self.meta_store.get(session_id)
+        return meta is None or meta.project_name == project_name
+
+    def _record_new_session_client_key(self, client_key: str, session_id: str) -> None:
+        self._new_session_client_keys[client_key] = session_id
+        self._new_session_client_keys.move_to_end(client_key)
+        while len(self._new_session_client_keys) > self._new_session_client_keys_max:
+            self._new_session_client_keys.popitem(last=False)
+
+    async def _resolve_new_session_config(
+        self,
+        *,
+        connection_id_provided: bool,
+        connection_id: int | None,
+        model_provided: bool,
+        model: str | None,
+        reasoning_effort_provided: bool,
+        reasoning_effort: str | None,
+        permission_mode_provided: bool,
+        permission_mode: str | None,
+    ) -> AgentSessionConfig:
+        factory = self._db_session_factory()
+        if factory is None:
+            return AgentSessionConfig(
+                connection_id=connection_id,
+                model=model,
+                permission_mode=DEFAULT_PERMISSION_MODE,
+            )
+        async with factory() as db:
+            defaults, _cap, _conn = await resolve_agent_session_defaults(db)
+            if not (connection_id_provided or model_provided or reasoning_effort_provided or permission_mode_provided):
+                return defaults
+            resolved = await resolve_switch_target(
+                db,
+                defaults,
+                connection_id_provided=connection_id_provided,
+                connection_id=connection_id,
+                model_provided=model_provided,
+                model=model,
+                reasoning_effort_provided=reasoning_effort_provided,
+                reasoning_effort=reasoning_effort,
+                permission_mode_provided=permission_mode_provided,
+                permission_mode=permission_mode,
+            )
+            return resolved.config
+
+    async def _create_new_session(
+        self,
+        project_name: str,
+        content: str,
+        images: list[ImageAttachment] | None,
+        locale: str,
+        client_key: str | None,
+        *,
+        connection_id_provided: bool = False,
+        connection_id: int | None = None,
+        model_provided: bool = False,
+        model: str | None = None,
+        reasoning_effort_provided: bool = False,
+        reasoning_effort: str | None = None,
+        permission_mode_provided: bool = False,
+        permission_mode: str | None = None,
+    ) -> dict[str, Any]:
+        prompt = self._prepare_content(content, images)
+        config = await self._resolve_new_session_config(
+            connection_id_provided=connection_id_provided,
+            connection_id=connection_id,
+            model_provided=model_provided,
+            model=model,
+            reasoning_effort_provided=reasoning_effort_provided,
+            reasoning_effort=reasoning_effort,
+            permission_mode_provided=permission_mode_provided,
+            permission_mode=permission_mode,
+        )
+        new_session_id = await self.session_manager.send_new_session(
+            project_name,
+            prompt,
+            locale=locale,
+            user_entry=self._build_user_log_entry(prompt),
+            client_key=client_key,
+            connection_id=config.connection_id,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            permission_mode=config.permission_mode,
+        )
+        managed = self.session_manager.sessions.get(new_session_id)
+        entry = managed.initial_user_log_entry if managed is not None else None
+        return {"status": "accepted", "session_id": new_session_id, "entry": entry, "queued_message": None}
+
+    @staticmethod
+    def _accepted_response(session_id: str, accepted: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        return {
+            "status": "accepted",
+            "session_id": session_id,
+            **extra,
+            "entry": accepted.get("entry"),
+            "queued_message": accepted.get("queued_message"),
+        }
+
+    _INTERRUPT_SETTLE_TIMEOUT = 30.0
+    _INTERRUPT_SETTLE_POLL = 0.05
+
+    async def rewrite_message(
+        self,
+        project_name: str,
+        session_id: str,
+        *,
+        anchor_entry_uuid: str,
+        content: str,
+        images: list[ImageAttachment] | None = None,
+        locale: str = DEFAULT_LOCALE,
+        client_key: str | None = None,
+    ) -> dict[str, Any]:
+        await asyncio.to_thread(self.pm.get_project_path, project_name)
+        if not client_key:
+            return await self._rewrite_message_once(
+                project_name,
+                session_id,
+                anchor_entry_uuid=anchor_entry_uuid,
+                content=content,
+                images=images,
+                locale=locale,
+                client_key=None,
+            )
+        async with self._rewrite_locks.lock_for(f"{session_id}:{client_key}"):
+            return await self._rewrite_message_once(
+                project_name,
+                session_id,
+                anchor_entry_uuid=anchor_entry_uuid,
+                content=content,
+                images=images,
+                locale=locale,
+                client_key=client_key,
+            )
+
+    async def _rewrite_message_once(
+        self,
+        project_name: str,
+        session_id: str,
+        *,
+        anchor_entry_uuid: str,
+        content: str,
+        images: list[ImageAttachment] | None,
+        locale: str,
+        client_key: str | None,
+    ) -> dict[str, Any]:
+        meta = await self.meta_store.get(session_id)
+        if meta is None or meta.project_name != project_name:
+            raise FileNotFoundError(f"session not found: {session_id}")
+        if meta.archived_readonly:
+            raise SessionArchivedError(session_id)
+
+        driver = self.session_manager.drivers.get(meta.engine_kind)
+        if driver is None or not driver.capabilities.supports_native_fork:
+            raise RewriteUnavailableError(f"engine {meta.engine_kind!r} does not support native fork/rewrite")
+
+        if meta.superseded_by is not None:
+            replay = await self._replay_rewrite(meta.superseded_by, client_key)
+            if replay is not None:
+                return replay
+            raise SessionSupersededError(f"session {session_id} has already been superseded by {meta.superseded_by}")
+
+        prompt = self._prepare_content(content, images)
+
+        if await self.session_manager.get_pending_questions_snapshot(session_id):
+            raise PendingQuestionError(f"session {session_id} has pending questions")
+
+        async with self._admission_locks.lock_for(session_id):
+            meta = await self.meta_store.get(session_id)
+            if meta is None or meta.project_name != project_name:
+                raise FileNotFoundError(f"session not found: {session_id}")
+            if meta.archived_readonly:
+                raise SessionArchivedError(session_id)
+            if meta.superseded_by is not None:
+                replay = await self._replay_rewrite(meta.superseded_by, client_key)
+                if replay is not None:
+                    return replay
+                raise SessionSupersededError(
+                    f"session {session_id} has already been superseded by {meta.superseded_by}"
+                )
+            meta = await self._ensure_session_config_initialized(meta)
+            await self._require_session_connection_exists(meta)
+            if self.session_manager.get_queued_messages_snapshot(session_id):
+                raise QueuedMessagesPendingError(f"session {session_id} has queued messages")
+
+            try:
+                await self.session_branch.validate_rewrite_anchor(session_id, anchor_entry_uuid)
+            except BranchAnchorError as exc:
+                raise RewriteAnchorError(
+                    f"anchor {anchor_entry_uuid} is not a forkable user message of session {session_id}"
+                ) from exc
+            await self._settle_running_session(session_id)
+            branched = await self._branch_or_reject(session_id, anchor_entry_uuid)
+
+        new_session_id = branched.session_id
+        try:
+            new_meta = await self.meta_store.get(new_session_id)
+            assert new_meta is not None
+            accepted = await self.session_manager.send_message(
+                new_session_id,
+                prompt,
+                meta=new_meta,
+                locale=locale,
+                user_entry=self._build_user_log_entry(prompt),
+                client_key=client_key,
+                resumable=branched.resumable,
+                fork_from_thread_id=branched.fork_from_thread_id,
+                fork_anchor_uuid=branched.fork_anchor_uuid,
+            )
+        except BaseException:
+            await self._discard_branch(session_id, new_session_id)
+            raise
+
+        await self._suppress_session_wakeups(session_id, reason="session_superseded")
+        return self._accepted_response(new_session_id, accepted, origin_session_id=session_id)
+
+    async def _replay_rewrite(self, new_session_id: str, client_key: str | None) -> dict[str, Any] | None:
+        if not client_key:
+            return None
+        accepted = self.session_manager.find_queued_message_by_client_key(new_session_id, client_key)
+        if accepted is None:
+            entry = await self.event_log_store.find_by_client_key(new_session_id, client_key)
+            if entry is None:
+                return None
+            accepted = {"entry": entry}
+        meta = await self.meta_store.get(new_session_id)
+        return self._accepted_response(
+            new_session_id,
+            accepted,
+            origin_session_id=meta.fork_parent_session_id if meta is not None else None,
+        )
+
+    async def _settle_running_session(self, session_id: str) -> None:
+        status = await self.session_manager.interrupt_session(session_id)
+        if status != "running":
+            return
+        deadline = asyncio.get_running_loop().time() + self._INTERRUPT_SETTLE_TIMEOUT
+        while status == "running":
+            if asyncio.get_running_loop().time() >= deadline:
+                raise InterruptSettleTimeoutError(f"session {session_id} did not settle after interrupt")
+            await asyncio.sleep(self._INTERRUPT_SETTLE_POLL)
+            status = await self.session_manager.get_status(session_id) or "idle"
+
+    async def _branch_or_reject(self, session_id: str, anchor_entry_uuid: str) -> BranchedSession:
+        try:
+            return await self.session_branch.branch(session_id, anchor_entry_uuid)
+        except BranchAnchorError as exc:
+            raise RewriteAnchorError(
+                f"anchor {anchor_entry_uuid} is not a forkable user message of session {session_id}"
+            ) from exc
+        except SessionBranchError as exc:
+            meta = await self.meta_store.get(session_id)
+            if meta is not None and meta.superseded_by is not None:
+                raise SessionSupersededError(
+                    f"session {session_id} has already been superseded by {meta.superseded_by}"
+                ) from exc
+            raise
+
+    async def _discard_branch(self, origin_session_id: str, new_session_id: str) -> None:
+        try:
+            if new_session_id in self.session_manager.sessions:
+                await self.session_manager.close_session(new_session_id, reason="message rewrite dispatch failed")
+        except Exception:
+            logger.exception("关闭未完成分支会话失败 session_id=%s", new_session_id)
+        try:
+            await self.session_branch.discard(origin_session_id, new_session_id)
+        except Exception:
+            logger.exception("撤回未完成分支失败 origin=%s new=%s", origin_session_id, new_session_id)
+
+    @staticmethod
+    def _image_block(img: ImageAttachment) -> dict[str, Any]:
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.media_type,
+                "data": img.data,
+            },
+        }
+
+    async def answer_user_question(
+        self,
+        session_id: str,
+        question_id: str,
+        answers: dict[str, str],
+        *,
+        meta: SessionMeta | None = None,
+    ) -> dict[str, Any]:
+        if meta is None:
+            meta = await self.meta_store.get(session_id)
+            if meta is None:
+                raise FileNotFoundError(f"session not found: {session_id}")
+        await self.session_manager.answer_user_question(session_id, question_id, answers)
+        return {"status": "accepted", "session_id": session_id, "question_id": question_id}
+
+    async def respond_approval(
+        self,
+        session_id: str,
+        approval_id: str,
+        resolution: ApprovalResolution,
+        *,
+        meta: SessionMeta | None = None,
+    ) -> dict[str, Any]:
+        if meta is None:
+            meta = await self.meta_store.get(session_id)
+            if meta is None:
+                raise FileNotFoundError(f"session not found: {session_id}")
+        status = await self.session_manager.respond_approval(session_id, approval_id, resolution)
+        return {
+            "status": status,
+            "session_id": session_id,
+            "approval_id": approval_id,
+            "decision": resolution.decision,
+        }
+
+    async def withdraw_queued_message(
+        self, project_name: str, session_id: str, message_id: str, *, intent: WithdrawalIntent
+    ) -> dict[str, Any]:
+        meta = await self.meta_store.get(session_id)
+        if meta is None or meta.project_name != project_name:
+            raise FileNotFoundError(f"session not found: {session_id}")
+        async with self._admission_locks.lock_for(session_id):
+            outcome, queued = await self.session_manager.withdraw_queued_message(session_id, message_id, intent)
+        return {
+            "session_id": session_id,
+            "id": message_id,
+            "outcome": outcome,
+            "message": queued.to_payload() if queued is not None and intent == "edit" else None,
+        }
+
+    async def resend_queued_message(
+        self, project_name: str, session_id: str, message_id: str, *, locale: str = DEFAULT_LOCALE
+    ) -> dict[str, Any]:
+        async with self._admission_locks.lock_for(session_id):
+            meta = await self.meta_store.get(session_id)
+            if meta is None or meta.project_name != project_name:
+                raise FileNotFoundError(f"session not found: {session_id}")
+            meta = await self._ensure_session_config_initialized(meta)
+            await self._require_session_connection_exists(meta)
+            queued = await self.session_manager.resend_queued_message(session_id, message_id, meta=meta, locale=locale)
+        return {"session_id": session_id, "id": message_id, "queued_message": queued.to_payload()}
+
+    async def update_session_config(
+        self,
+        project_name: str,
+        session_id: str,
+        *,
+        connection_id_provided: bool = False,
+        connection_id: int | None = None,
+        model_provided: bool = False,
+        model: str | None = None,
+        reasoning_effort_provided: bool = False,
+        reasoning_effort: str | None = None,
+        permission_mode_provided: bool = False,
+        permission_mode: str | None = None,
+        locale: str = DEFAULT_LOCALE,
+    ) -> dict[str, Any]:
+        await asyncio.to_thread(self.pm.get_project_path, project_name)
+        async with self._admission_locks.lock_for(session_id):
+            meta = await self.meta_store.get(session_id)
+            if meta is None or meta.project_name != project_name:
+                raise FileNotFoundError(f"session not found: {session_id}")
+            if meta.archived_readonly:
+                raise SessionArchivedError(session_id)
+            if meta.superseded_by is not None:
+                raise SessionSupersededError(
+                    f"session {session_id} has already been superseded by {meta.superseded_by}"
+                )
+            live_status = await self.session_manager.get_status(session_id) or meta.status
+            if live_status == "running":
+                raise SessionBusyError(f"session {session_id} is running")
+            if self.session_manager.get_queued_messages_snapshot(session_id):
+                raise SessionBusyError(f"session {session_id} has queued messages")
+            if await self.session_manager.get_pending_questions_snapshot(session_id):
+                raise SessionBusyError(f"session {session_id} has pending questions")
+            if await self.session_manager.get_pending_approvals_snapshot(session_id):
+                raise SessionBusyError(f"session {session_id} has pending approvals")
+
+            meta = await self._ensure_session_config_initialized(meta)
+            factory = self._db_session_factory()
+            assert factory is not None
+            async with factory() as db:
+                resolved = await resolve_switch_target(
+                    db,
+                    AgentSessionConfig(
+                        connection_id=meta.connection_id,
+                        model=meta.model,
+                        reasoning_effort=meta.reasoning_effort,
+                        permission_mode=meta.permission_mode,
+                    ),
+                    current_engine_kind=meta.engine_kind,
+                    connection_id_provided=connection_id_provided,
+                    connection_id=connection_id,
+                    model_provided=model_provided,
+                    model=model,
+                    reasoning_effort_provided=reasoning_effort_provided,
+                    reasoning_effort=reasoning_effort,
+                    permission_mode_provided=permission_mode_provided,
+                    permission_mode=permission_mode,
+                )
+
+            extra_broadcast = {
+                "connection_missing": False,
+                "account_changed": False,
+                "archived_readonly": False,
+                "reasoning_efforts_known": resolved.capability.reasoning_efforts_known,
+                "allowed_reasoning_efforts": list(resolved.capability.allowed_reasoning_efforts),
+                "hide_reasoning_effort": resolved.capability.hide_reasoning_effort,
+            }
+            switch_mode = await self.session_manager.switch_session_config(
+                session_id,
+                meta,
+                target_connection_id=resolved.config.connection_id,
+                target_model=resolved.config.model,
+                target_reasoning_effort=resolved.config.reasoning_effort,
+                target_permission_mode=resolved.config.permission_mode,
+                locale=locale,
+                extra_broadcast=extra_broadcast,
+                defaults=resolved.config,
+            )
+            config_epoch = self.session_manager.config_epoch
+            config_revision = self.session_manager.config_revision(session_id)
+
+            engine_kind = resolved.connection.engine_kind if resolved.connection is not None else meta.engine_kind
+            driver = self.session_manager.drivers.require(engine_kind)
+            try:
+                updated = await self.meta_store.get(session_id)
+            except Exception:
+                logger.warning("配置已切换，读取会话快照失败 session_id=%s", session_id, exc_info=True)
+                updated = None
+            resident = self.session_manager.sessions.get(session_id)
+            if updated is None:
+                same_connection = meta.connection_id == resolved.config.connection_id
+                account_ref = meta.account_ref
+                if not same_connection and resolved.connection is not None:
+                    account_ref = resident.account_ref if resident is not None else resolved.connection.account_ref
+                updated = meta.model_copy(
+                    update={
+                        "connection_id": resolved.config.connection_id,
+                        "model": resolved.config.model,
+                        "reasoning_effort": resolved.config.reasoning_effort,
+                        "permission_mode": resolve_effective_permission_mode(
+                            resolved.config.permission_mode,
+                            engine_kind=engine_kind,
+                            supported_modes=driver.capabilities.supported_permission_modes,
+                            enforces_approval_required=driver.capabilities.enforces_approval_required,
+                        ),
+                        "engine_kind": engine_kind,
+                        "account_ref": account_ref,
+                        "engine_thread_id": resident.handle.engine_thread_id
+                        if resident is not None
+                        else meta.engine_thread_id,
+                        "context_usage": meta.context_usage
+                        if same_connection and meta.model == resolved.config.model
+                        else None,
+                    }
+                )
+            updated = updated.model_copy(
+                update={
+                    **extra_broadcast,
+                    "account_changed": self._account_changed(updated, resolved.connection),
+                    "status": resident.status if resident is not None else updated.status,
+                    "capabilities": driver.capabilities,
+                }
+            )
+        return {
+            "session": updated.model_dump(mode="json"),
+            "switch_mode": switch_mode,
+            "config_epoch": config_epoch,
+            "config_revision": config_revision,
+            "reasoning_efforts_known": resolved.capability.reasoning_efforts_known,
+            "allowed_reasoning_efforts": list(resolved.capability.allowed_reasoning_efforts),
+            "hide_reasoning_effort": resolved.capability.hide_reasoning_effort,
+            "reasoning_effort_reset": resolved.reasoning_effort_reset,
+            "reasoning_effort_reset_from": resolved.reasoning_effort_reset_from,
+        }
+
+    async def send_queued_message_now(self, project_name: str, session_id: str, message_id: str) -> dict[str, Any]:
+        meta = await self.meta_store.get(session_id)
+        if meta is None or meta.project_name != project_name:
+            raise FileNotFoundError(f"session not found: {session_id}")
+        async with self._admission_locks.lock_for(session_id):
+
+            async def _prepare_redelivery() -> SessionMeta:
+                fresh_meta = await self.meta_store.get(session_id)
+                if fresh_meta is None or fresh_meta.project_name != project_name:
+                    raise FileNotFoundError(f"session not found: {session_id}")
+                initialized = await self._ensure_session_config_initialized(fresh_meta)
+                await self._require_session_connection_exists(initialized)
+                return initialized
+
+            outcome = await self.session_manager.send_queued_message_now(
+                session_id, message_id, before_deliver=_prepare_redelivery
+            )
+        return {"session_id": session_id, "id": message_id, "outcome": outcome}
+
+    async def interrupt_session(self, session_id: str, *, meta: SessionMeta | None = None) -> dict[str, Any]:
+        if meta is None:
+            meta = await self.meta_store.get(session_id)
+            if meta is None:
+                raise FileNotFoundError(f"session not found: {session_id}")
+        session_status = await self.session_manager.interrupt_session(session_id)
+        return {
+            "status": "accepted",
+            "session_id": session_id,
+            "session_status": session_status,
+        }
+
+    async def list_session_entries(
+        self,
+        session_id: str,
+        *,
+        meta: SessionMeta | None = None,
+        after_seq: int = -1,
+    ) -> dict[str, Any]:
+        if meta is None:
+            meta = await self.meta_store.get(session_id)
+            if meta is None:
+                raise FileNotFoundError(f"session not found: {session_id}")
+        status = await self.session_manager.get_status(session_id) or meta.status
+        entries = await self.event_log.list_entries(session_id, after_seq=after_seq)
+        draft_state = (
+            self.session_manager.get_draft_state(session_id) if status == "running" else {"draft": None, "rev": 0}
+        )
+        return {
+            "session_id": session_id,
+            "status": status,
+            "entries": entries,
+            "draft": draft_state["draft"],
+            "draft_rev": draft_state["rev"],
+        }
+
+    async def stream_entry_events(
+        self,
+        session_id: str,
+        *,
+        meta: SessionMeta | None = None,
+        request: Request | None = None,
+        after_seq: int = -1,
+    ) -> AsyncIterator[ServerSentEvent]:
+        stopped = self.session_manager.streams_stopped
+        if stopped.is_set():
+            return
+        if meta is None:
+            meta = await self.meta_store.get(session_id)
+            if meta is None:
+                raise FileNotFoundError(f"session not found: {session_id}")
+
+        last_seq = after_seq
+        async with self.session_manager.stream_messages(
+            session_id, idle_timeout=self.stream_heartbeat_seconds
+        ) as stream:
+            ready = await anext(stream, None)
+            if not isinstance(ready, SubscriptionReady):
+                return
+            self.wakeup_coordinator.schedule_session_reconcile(session_id)
+            history = asyncio.create_task(self.event_log.list_entries(session_id, after_seq=last_seq))
+            stopping = asyncio.create_task(stopped.wait())
+            try:
+                await asyncio.wait((history, stopping), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                history.cancel()
+                stopping.cancel()
+                await asyncio.gather(history, stopping, return_exceptions=True)
+            if stopped.is_set():
+                return
+            for entry in history.result():
+                if stopped.is_set():
+                    return
+                last_seq = max(last_seq, self._entry_seq(entry))
+                yield self._entry_sse_event(entry)
+
+            if stopped.is_set():
+                return
+            yield self._draft_sse_event(session_id)
+
+            yield self._sse_event(
+                "queue",
+                {"session_id": session_id, "messages": self.session_manager.get_queued_messages_snapshot(session_id)},
+            )
+
+            for question in await self.session_manager.get_pending_questions_snapshot(session_id):
+                yield self._sse_event("question", {**question, "session_id": session_id})
+
+            for approval in await self.session_manager.get_pending_approvals_snapshot(session_id):
+                yield self._sse_event("approval", {"session_id": session_id, "approval": approval})
+
+            async with self._admission_locks.lock_for(session_id):
+                fresh_meta = await self.meta_store.get(session_id) or meta
+                config_epoch = self.session_manager.config_epoch
+                config_revision = self.session_manager.config_revision(session_id)
+                raw_initial_usage = (
+                    self.session_manager.get_context_usage_snapshot(session_id)
+                    if session_id in self.session_manager.sessions
+                    else fresh_meta.context_usage
+                )
+            enriched_meta = (await self._enrich_sessions([fresh_meta]))[0]
+
+            status: SessionStatus = await self.session_manager.get_status(session_id) or enriched_meta.status
+            yield self._sse_event("status", self._build_status_event_payload(status=status, session_id=session_id))
+
+            yield self._sse_event(
+                "session_config",
+                {
+                    "session_id": session_id,
+                    "config_epoch": config_epoch,
+                    "config_revision": config_revision,
+                    "engine_kind": enriched_meta.engine_kind,
+                    "connection_id": enriched_meta.connection_id,
+                    "model": enriched_meta.model,
+                    "reasoning_effort": enriched_meta.reasoning_effort,
+                    "permission_mode": enriched_meta.permission_mode,
+                    "connection_missing": enriched_meta.connection_missing,
+                    "account_changed": enriched_meta.account_changed,
+                    "archived_readonly": enriched_meta.archived_readonly,
+                    "capabilities": (
+                        enriched_meta.capabilities.model_dump(mode="json")
+                        if enriched_meta.capabilities is not None
+                        else None
+                    ),
+                    "reasoning_efforts_known": enriched_meta.reasoning_efforts_known,
+                    "allowed_reasoning_efforts": list(enriched_meta.allowed_reasoning_efforts),
+                    "hide_reasoning_effort": enriched_meta.hide_reasoning_effort,
+                },
+            )
+
+            yield self._sse_event(
+                "context_usage",
+                {
+                    "session_id": session_id,
+                    "context_usage": (
+                        raw_initial_usage.model_dump(mode="json")
+                        if isinstance(raw_initial_usage, ContextUsageSnapshot)
+                        else None
+                    ),
+                },
+            )
+
+            async for stream_event in stream:
+                if request is not None and await request.is_disconnected():
+                    break
+
+                if isinstance(stream_event, Heartbeat):
+                    live_status = await self.session_manager.get_status(session_id) or status
+                    if live_status != status:
+                        status = live_status
+                        for event in self._status_change_events(status, session_id):
+                            yield event
+                    continue
+
+                if not isinstance(stream_event, LiveMessage):
+                    continue
+
+                message = stream_event.message
+                msg_type = message.get("type", "")
+
+                if (
+                    msg_type in ("log_entry", "log_delta", "ask_user_question", "approval", "queued_message")
+                    and status != "running"
+                ):
+                    live_status = await self.session_manager.get_status(session_id) or status
+                    if live_status == "running":
+                        status = live_status
+                        for event in self._status_change_events(status, session_id):
+                            yield event
+
+                if msg_type == "log_entry":
+                    entry = message.get("entry")
+                    if isinstance(entry, dict):
+                        seq = self._entry_seq(entry)
+                        if seq > last_seq:
+                            last_seq = seq
+                            yield self._entry_sse_event(entry)
+                    continue
+
+                if msg_type == "log_delta":
+                    yield self._sse_event("delta", {k: v for k, v in message.items() if k != "type"})
+                    continue
+
+                if msg_type == "queued_message":
+                    if message.get("op") == "remove":
+                        removed = {k: v for k, v in message.items() if k in ("id", "withdrawn", "message")}
+                        yield self._sse_event("queue_remove", {"session_id": session_id, **removed})
+                    elif message.get("op") == "reorder":
+                        yield self._sse_event("queue", {"session_id": session_id, "messages": message.get("messages")})
+                    else:
+                        yield self._sse_event(
+                            "queue_upsert", {"session_id": session_id, "message": message.get("message")}
+                        )
+                    continue
+
+                if msg_type == "ask_user_question":
+                    yield self._sse_event(
+                        "question",
+                        await self._with_session_metadata(copy.deepcopy(message), session_id=session_id),
+                    )
+                    continue
+
+                if msg_type == "approval":
+                    yield self._sse_event("approval", {k: v for k, v in message.items() if k != "type"})
+                    continue
+
+                if msg_type == "approval_resolved":
+                    yield self._sse_event("approval_resolved", {k: v for k, v in message.items() if k != "type"})
+                    continue
+
+                if msg_type == "session_config":
+                    yield self._sse_event("session_config", {k: v for k, v in message.items() if k != "type"})
+                    continue
+
+                if msg_type == "context_usage":
+                    yield self._sse_event("context_usage", {k: v for k, v in message.items() if k != "type"})
+                    continue
+
+                if msg_type == "runtime_status":
+                    terminal = self._check_runtime_status_terminal(message, session_id)
+                    if terminal is not None:
+                        status = terminal.data["status"]
+                        yield terminal
+                    continue
+
+    def _draft_sse_event(self, session_id: str) -> ServerSentEvent:
+        return self._sse_event("draft", {"session_id": session_id, **self.session_manager.get_draft_state(session_id)})
+
+    def _status_change_events(self, status: SessionStatus, session_id: str) -> list[ServerSentEvent]:
+        events = [self._sse_event("status", self._build_status_event_payload(status=status, session_id=session_id))]
+        if status == "running":
+            events.append(self._draft_sse_event(session_id))
+        return events
+
+    async def stream_startup_failure_events(
+        self,
+        session_id: str,
+        failure: dict[str, Any],
+    ) -> AsyncIterator[ServerSentEvent]:
+        entry = build_failure_entry(failure)
+        await self.meta_store.update_status(session_id, "error")
+        yield self._sse_event("entry", entry)
+        yield self._sse_event(
+            "status",
+            self._build_status_event_payload(status="error", session_id=session_id),
+        )
+
+    @staticmethod
+    def _entry_seq(entry: dict[str, Any]) -> int:
+        seq = entry.get("seq")
+        return seq if isinstance(seq, int) else -1
+
+    @staticmethod
+    def _entry_sse_event(entry: dict[str, Any]) -> ServerSentEvent:
+        return ServerSentEvent(event="entry", data=entry, id=str(entry.get("seq")))
+
+    _TERMINAL_STATUSES: ClassVar[frozenset[SessionStatus]] = frozenset(
+        {"idle", "running", "completed", "error", "interrupted"}
+    )
+
+    def _check_runtime_status_terminal(self, message: dict[str, Any], session_id: str) -> ServerSentEvent | None:
+        runtime_status = str(message.get("status") or "").strip()
+        if runtime_status in self._TERMINAL_STATUSES:
+            return self._sse_event(
+                "status",
+                self._build_status_event_payload(
+                    status=runtime_status,
+                    session_id=session_id,
+                    result_message=message,
+                ),
+            )
+        return None
+
+    @staticmethod
+    def _sse_event(event: str, data: dict[str, Any]) -> ServerSentEvent:
+        return ServerSentEvent(event=event, data=data)
+
+    @staticmethod
+    def _build_status_event_payload(
+        status: SessionStatus,
+        session_id: str,
+        result_message: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        message = result_message if isinstance(result_message, dict) else {}
+        subtype = message.get("subtype")
+        stop_reason = message.get("stop_reason")
+        is_error = bool(message.get("is_error"))
+        if status == "error" and subtype is None:
+            subtype = "error"
+        if status == "error":
+            is_error = True
+        payload: dict[str, Any] = {
+            "status": status,
+            "subtype": subtype,
+            "stop_reason": stop_reason,
+            "is_error": is_error,
+            "session_id": session_id,
+        }
+        api_error_status = message.get("api_error_status")
+        if api_error_status is not None:
+            payload["api_error_status"] = api_error_status
+        return payload
+
+    async def _with_session_metadata(
+        self,
+        payload: dict[str, Any],
+        *,
+        session_id: str,
+    ) -> dict[str, Any]:
+        normalized = dict(payload)
+        normalized["session_id"] = session_id
+        normalized.pop("sdk_session_id", None)
+        return normalized
+
+    async def shutdown(self) -> None:
+        await self.wakeup_coordinator.stop()
+        await self.session_manager.shutdown_gracefully()
+
+    _SKILL_ICONS: ClassVar[dict[str, str]] = {
+        "video-workflow": "clapperboard",
+        "generate-storyboard": "images",
+        "generate-grid": "grid-2x2",
+        "generate-video": "film",
+        "generate-narration-audio": "audio-lines",
+        "generate-assets": "users",
+        "edit-video": "scissors",
+    }
+
+    def list_available_skills(self, project_name: str | None = None) -> list[dict[str, str]]:
+        if project_name:
+            self.pm.get_project_path(project_name)
+        source_roots = {"agent": agent_profile_dir() / ".agents" / "skills"}
+        skills: list[dict[str, str]] = []
+        seen_keys: set[str] = set()
+        for scope, root in source_roots.items():
+            if not root.exists() or not root.is_dir():
+                continue
+            try:
+                directories = sorted(root.iterdir())
+            except OSError:
+                continue
+            for skill_dir in directories:
+                if not skill_dir.is_dir():
+                    continue
+                skill_file = self._resolve_skill_entry_file(skill_dir)
+                if skill_file is None:
+                    continue
+                try:
+                    metadata = self._load_skill_metadata(skill_file, skill_dir.name)
+                except OSError:
+                    continue
+                if metadata is None or not metadata["user_invocable"]:
+                    continue
+                key = f"{scope}:{metadata['name']}"
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                skill_entry: dict[str, Any] = {
+                    "name": metadata["name"],
+                    "description": metadata["description"],
+                    "scope": scope,
+                    "path": str(skill_file),
+                }
+                icon = self._SKILL_ICONS.get(metadata["name"])
+                if icon:
+                    skill_entry["icon"] = icon
+                skills.append(skill_entry)
+        return skills
+
+    @staticmethod
+    def _resolve_skill_entry_file(skill_dir: Path) -> Path | None:
+        variants = [skill_dir / f"SKILL.{mode}.md" for mode in sorted(VALID_CONTENT_MODES)]
+        existing = [v for v in variants if v.is_file()]
+        common = skill_dir / "SKILL.md"
+        if common.is_file():
+            if existing:
+                logger.warning("skill %s 同时存在 common 与 content_mode 变体，跳过", skill_dir.name)
+                return None
+            return common
+        if not existing:
+            return None
+        if len(existing) != len(variants):
+            missing = [path.name for path in variants if path not in existing]
+            logger.warning("skill %s 的 content_mode 变体不完整，缺少 %s，跳过", skill_dir.name, missing)
+            return None
+        try:
+            metadata = [AssistantService._load_skill_metadata(v, skill_dir.name) for v in existing]
+        except OSError:
+            return None
+        if any(item is None for item in metadata):
+            return None
+        identities = {(item["name"], item["user_invocable"]) for item in metadata if item is not None}
+        if len(identities) > 1:
+            logger.warning(
+                "skill %s 各 content_mode 变体的 name 或 user-invocable 不一致，跳过；"
+                "请保证所有 SKILL.<mode>.md frontmatter 身份一致",
+                skill_dir.name,
+            )
+            return None
+        return existing[0]
+
+    @staticmethod
+    def _load_skill_metadata(skill_file: Path, fallback_name: str) -> dict[str, Any] | None:
+        try:
+            content = skill_file.read_text(encoding="utf-8-sig")
+        except UnicodeError as exc:
+            logger.warning("invalid skill encoding in %s: %s; skipping", skill_file, exc)
+            return None
+        if content.lstrip().startswith("---"):
+            try:
+                metadata = parse_profile_metadata(skill_file)
+            except FrontmatterError as exc:
+                logger.warning("invalid skill frontmatter in %s: %s; skipping", skill_file, exc)
+                return None
+            return {
+                "name": metadata.name,
+                "description": metadata.description,
+                "user_invocable": metadata.user_invocable,
+            }
+        name = fallback_name
+        description = ""
+        for line in content.splitlines():
+            text = line.strip()
+            if text and not text.startswith("#"):
+                description = text
+                break
+        return {"name": name, "description": description, "user_invocable": True}

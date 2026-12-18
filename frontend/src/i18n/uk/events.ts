@@ -1,0 +1,83 @@
+export default {
+  "label.grid": 'Багатопанельна розкадровка «{{id}}»',
+  "label.grid_split": 'Розділення багатопанельної розкадровки «{{id}}»',
+  "label.voice_sample": 'Зразок голосу «{{id}}»',
+  "label.asset_image_character": 'Зображення ресурсу для персонажа «{{id}}»',
+  "label.asset_image_scene": 'Зображення ресурсу для сцени «{{id}}»',
+  "label.asset_image_prop": 'Зображення ресурсу для реквізиту «{{id}}»',
+  "label.asset_image_product": 'Зображення ресурсу для продукту «{{id}}»',
+  "label.asset_image_character_derivative": 'Зображення ресурсу для похідного варіанта персонажа «{{id}}»',
+  "label.skeleton_segments": 'Сегмент «{{id}}»',
+  "label.skeleton_scenes": 'Сцена «{{id}}»',
+  "label.skeleton_shots": 'Кадр «{{id}}»',
+  "label.skeleton_video_units": 'Відеофрагмент «{{id}}»',
+  "label.narration_audio": 'Закадрове озвучення «{{id}}»',
+  "label.named_entity_character": 'Персонаж «{{id}}»',
+  "label.named_entity_scene": 'Сцена «{{id}}»',
+  "label.named_entity_prop": 'Реквізит «{{id}}»',
+  "label.named_entity_product": 'Продукт «{{id}}»',
+  "label.named_entity_character_derivative": 'Похідний варіант персонажа «{{id}}»',
+  "label.character_reference_audio": 'Еталонне аудіо для персонажа «{{id}}»',
+  "label.project_settings": "Налаштування проєкту",
+  "label.overview": "Огляд проєкту",
+  "label.episode": "{{episode_name}}",
+  "label.script_plan": "План сценарію для {{episode_name}}",
+
+  "entity.project": "проєкти",
+  "entity.character": "персонажі",
+  "entity.scene": "сцени",
+  "entity.prop": "реквізит",
+  "entity.product": "продукти",
+  "entity.segment": "сегменти",
+  "entity.drama_scene": "сцени",
+  "entity.shot": "кадри",
+  "entity.reference_unit": "відеофрагменти",
+  "entity.episode": "серії",
+  "entity.script_plan": "плани сценарію",
+  "entity.overview": "огляди проєкту",
+  "entity.draft": "результати плану сценарію",
+  "entity.grid": "багатопанельні розкадровки",
+  "entity.task": "завдання",
+  "entity.fallback": "елементи",
+
+  "noun.storyboard_image": "зображення розкадрування",
+  "noun.video": "відео",
+  "noun.grid": "багатопанельні розкадровки",
+  "noun.narration_audio": "закадрове озвучення",
+  "noun.voice_sample": "зразки голосу",
+
+  "single.storyboard_ready": "Зображення розкадрування готове: {{label}}",
+  "single.video_ready": "Відео готове: {{label}}",
+  "single.generated": "Готово: {{label}}",
+  "single.completed": "Завершено: {{label}}",
+  "single.created": "Створено: {{label}}",
+  "single.deleted": "Видалено: {{label}}",
+  "single.updated": "Оновлено: {{label}}",
+
+  "deferred.storyboard_ready":
+    "ШІ щойно згенерував зображення розкадрування: {{label}}. Натисніть, щоб переглянути",
+  "deferred.video_ready":
+    "ШІ щойно згенерував відео: {{label}}. Натисніть, щоб переглянути",
+  "deferred.generated": "Готово: {{label}}",
+  "deferred.completed": "Завершено: {{label}}",
+  "deferred.created": "ШІ щойно додав: {{label}}. Натисніть, щоб переглянути",
+  "deferred.deleted": "ШІ щойно видалив: {{label}}. Натисніть, щоб переглянути",
+  "deferred.updated": "ШІ щойно оновив: {{label}}. Натисніть, щоб переглянути",
+
+  "group.generated": "Згенеровано: {{entity}} ({{count}}) — {{summary}}",
+  "group.created": "Додано: {{entity}} ({{count}}) — {{summary}}",
+  "group.deleted": "Видалено: {{entity}} ({{count}}) — {{summary}}",
+  "group.updated": "Оновлено: {{entity}} ({{count}}) — {{summary}}",
+
+  "group_deferred.generated":
+    "ШІ щойно згенерував: {{entity}} ({{count}}) — {{summary}}. Натисніть, щоб переглянути",
+  "group_deferred.created":
+    "ШІ щойно додав: {{entity}} ({{count}}) — {{summary}}. Натисніть, щоб переглянути",
+  "group_deferred.deleted":
+    "ШІ щойно видалив: {{entity}} ({{count}}) — {{summary}}. Натисніть, щоб переглянути",
+  "group_deferred.updated":
+    "ШІ щойно оновив: {{entity}} ({{count}}) — {{summary}}. Натисніть, щоб переглянути",
+
+  "list.separator": ", ",
+  "list.more_suffix": " та інші",
+};

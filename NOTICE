@@ -1,0 +1,51 @@
+Повідомлення YV Art
+
+YV Art
+Copyright © 2026 YV Art.
+
+Цей проєкт розповсюджується за ліцензією MIT.
+Повні умови ліцензії проєкту див. у файлі LICENSE (та LICENSES/MIT.txt).
+
+==== Торгова марка ====
+
+Назва та логотип YV Art / YAROVISION не ліцензуються окремо за умовами стороннього коду.
+
+==== Сторонній компонент: FFmpeg ====
+
+YV Art залежить від Python-пакета imageio-ffmpeg (BSD-2-Clause), платформові wheel-пакети
+якого розповсюджують незмінений, статично зібраний виконуваний файл FFmpeg. YV Art
+запускає цей виконуваний файл як окремий процес для обробки медіа, і Docker-образ
+також постачається з ним.
+
+FFmpeg — Copyright (c) 2000-2024 the FFmpeg developers. Вбудовані збірки
+сконфігуровані з --enable-gpl і містять GPL-компоненти, такі як libx264, тому вони
+ліцензуються за GNU General Public License (збірки для Linux та Windows додатково
+сконфігуровані з --enable-version3 — GPL версії 3 або пізнішої).
+
+Вбудовані збірки (imageio-ffmpeg 0.6.0):
+  - Linux x86_64 / aarch64: FFmpeg 7.0.2, статична збірка John Van Sickle
+    (https://johnvansickle.com/ffmpeg/)
+  - Windows x86_64: FFmpeg 7.1, збірка gyan.dev
+    (https://www.gyan.dev/ffmpeg/builds/)
+  - macOS x86_64 / arm64: статична збірка FFmpeg 7.1
+Бінарні файли опубліковано за адресою:
+https://github.com/imageio/imageio-binaries/tree/master/ffmpeg
+
+Відповідний вихідний код:
+  - Вихідний код релізів FFmpeg: https://ffmpeg.org/releases/ (ffmpeg-7.0.2 та
+    ffmpeg-7.1), git-теги n7.0.2 і n7.1 на https://git.ffmpeg.org/ffmpeg.git
+  - Конфігурацію збірки кожного бінарного файлу виводить команда `ffmpeg -version`;
+    на сторінках збирачів вище наведено посилання на вихідний код вбудованих бібліотек.
+
+==== Сторонній компонент: Source Han Sans ====
+
+YV Art містить файл lib/subtitle_style/fonts/SourceHanSansCN-Bold.otf — підмножину OTF
+Source Han Sans CN Bold з релізу Adobe source-han-sans 2.005R
+(https://github.com/adobe-fonts/source-han-sans) і використовує його для відтворення
+субтитрів, що вшиваються у фінальне відео. Файл шрифту розповсюджується без змін.
+
+Source Han Sans — Copyright 2014-2025 Adobe (http://www.adobe.com/), із
+зарезервованою назвою шрифту 'Source'. Він ліцензується за SIL Open Font License,
+версії 1.1; текст ліцензії міститься у lib/subtitle_style/fonts/LICENSE.txt.
+
+==== Кінець повідомлень ====

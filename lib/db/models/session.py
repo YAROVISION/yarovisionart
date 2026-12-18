@@ -1,0 +1,41 @@
+"""Agent session ORM model."""
+
+from __future__ import annotations
+
+from sqlalchemy import Boolean, Index, Integer, String, Text, false
+from sqlalchemy.orm import Mapped, mapped_column
+
+from lib.db.base import Base, TimestampMixin, UserOwnedMixin
+
+
+class AgentSession(TimestampMixin, UserOwnedMixin, Base):
+    __tablename__ = "agent_sessions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    sdk_session_id: Mapped[str] = mapped_column(String, unique=True)
+    project_name: Mapped[str] = mapped_column(String, nullable=False)
+    title: Mapped[str] = mapped_column(String, server_default="")
+    status: Mapped[str] = mapped_column(String, server_default="idle")
+    superseded_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    fork_parent_session_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    fork_anchor_uuid: Mapped[str | None] = mapped_column(String, nullable=True)
+    engine_kind: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="claude_code", server_default="claude_code"
+    )
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    engine_thread_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    account_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    permission_mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="full-access", server_default="full-access"
+    )
+    archived_readonly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    migration_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    handoff_metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reasoning_effort: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    context_usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("idx_agent_sessions_project", "project_name", "updated_at"),
+        Index("idx_agent_sessions_status", "status"),
+    )

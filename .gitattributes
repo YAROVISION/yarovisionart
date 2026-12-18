@@ -1,0 +1,2 @@
+# Заводський знімок перевіряється побайтово за SHA-256 (manifest.json зберігає хеш catalog.json), під час checkout не можна змінювати символи нового рядка.
+lib/catalog/snapshot/*.json -text

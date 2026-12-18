@@ -1,0 +1,458 @@
+[project]
+name = "arcreel"
+# керується release-please — не оновлюйте вручну
+version = "0.40.0"
+description = "AI video generation workspace"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.138.2",
+    "starlette>=1.8.0",
+    "google-genai>=2.34.0",
+    "Pillow>=12.1.1",
+    "pydantic>=2.12.5",
+    "pydantic-core>=2.46.4",
+    "PyYAML>=6.0.3",
+    "python-dotenv>=1.2.1",
+    "python-multipart>=0.0.22",
+    "uvicorn>=0.41.0",
+    "pyjwt>=2.12.1",
+    "cryptography>=44.0.0",
+    "sqlalchemy[asyncio]>=2.0.48",
+    "aiosqlite>=0.22.1",
+    "asyncpg>=0.31.0",
+    "alembic>=1.18.4",
+    "pwdlib[argon2]>=0.3.0",
+    "volcengine-python-sdk[ark]>=5.0.17",
+    "openai>=2.30.0",
+    "xai-sdk>=1.20.0",
+    "pyjianyingdraft>=0.3.0",
+    "charset-normalizer>=3.4.6",
+    "docx2txt>=0.9",
+    "mammoth>=1.12.0",
+    "beautifulsoup4>=4.14.3",
+    "lxml>=6.1.0",
+    "packaging>=24.0",
+    "portalocker>=2.10.1",
+    "pdf-oxide>=0.3.46",
+    "socksio>=1.0.0",
+    "mcp>=1.29.0,<2",
+    "jsonschema>=4.26.0",
+    "httpx>=0.28.1",
+    "grpcio>=1.83.0",
+    "numpy>=2.5.2",
+    "jinja2>=3.1.6",
+    "arcreel-market-core",
+    "arcreel-catalog-core",
+    "imageio-ffmpeg>=0.6.0",
+    "anthropic>=0.125.0,<1",
+    "boto3>=1.44.13",
+    "botocore>=1.44.13",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+    "pytest-asyncio>=1.3.0",
+    "pytest-cov>=7.0.0",
+    "ruff>=0.16.0",
+    "pre-commit>=4.0.0",
+    "python-docx>=1.2.0",
+    "basedpyright>=1.39.4",
+    "import-linter>=2.13",
+    "pytest-xdist>=3.8.0",
+    "pytest-timeout>=2.4.0",
+    "respx>=0.22.0",
+    "deptry>=0.24.0",
+    "pytest-testmon>=2.2.0",
+    "blockbuster>=1.5.29",
+    "anyio>=4.14.2",
+    "time-machine>=3.6.0",
+    "tree-sitter-language-pack==0.13.0",
+    "tree-sitter>=0.25,<0.27",
+    "hypothesis>=6.170.17",
+    "coverage>=7.15.4",
+    "psutil>=7.2.2",
+]
+
+[tool.uv.workspace]
+members = ["packages/arcreel-market-core", "packages/arcreel-catalog-core"]
+
+[tool.uv.sources]
+arcreel-market-core = { workspace = true }
+arcreel-catalog-core = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["lib", "server"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "packages/arcreel-catalog-core/tests/test_*_invariants.py"]
+addopts = "--strict-markers --durations=25"
+asyncio_mode = "auto"
+timeout = 120
+# Метод signal діє для async- та sync-тестів; тайм-аут проявляється як звичайний failure (сесія триває, teardown
+# коректний, можна атрибутувати); метод thread жорстко вбиває процес через os._exit, що під xdist еквівалентно падінню воркера.
+timeout_method = "signal"
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"
+markers = [
+    "released_archive: 真实旧发行版导出包的升级回归",
+    "invariant: 高危域的属性、状态机与反例重放",
+    "unit: 快速、隔离的测试；可只读访问仓库内已提交的文件，写文件只落在 tmp_path，不触达真实 DB、子进程、网络或外部服务",
+    "integration: 跨模块真实协作测试；禁止 mock 被测 module 的公共入口（否则是在测 mock 本身）",
+    "e2e: 端到端、依赖真实外部资源（远程 API、大模型调用、重型 ffmpeg 等）的测试；CI 默认跳过",
+    "sqlite_only: 仅适用于 SQLite 的测试（依赖 SQLite 特定 fixture / 行为，PG CI job 会跳过）",
+    "uses_db: 触达真实数据库的测试（repo/DAO/ORM/迁移）；PG job 用 `-m uses_db` 选集合。由 conftest 根据 fixture 使用自动注入",
+    "local_port: 绑定 127.0.0.1 端口的测试；在禁止绑定本地端口的环境（如 Agent 沙箱）中由 conftest 跳过并给出原因",
+]
+
+[tool.coverage.run]
+source = ["lib", "server", "arcreel_market_core", "arcreel_catalog_core"]
+concurrency = ["greenlet", "thread"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+exclude_lines = [
+    'if __name__ == "__main__":',
+    "if __name__ == '__main__':",
+]
+
+[tool.importlinter]
+root_packages = ["lib", "server", "arcreel_market_core", "arcreel_catalog_core"]
+include_external_packages = true
+
+# ignore_imports — це baseline наявних порушень; кожен рядок фіксує **кінцеве ребро ланцюга порушення**, а не перший перехід,
+# тому нові зворотні залежності проміжних модулів (project_manager / usage_repo тощо) усе одно блокуватимуться контрактом.
+# Перед додаванням нового запису переконайтеся, що це ребро не можна усунути на місці; після усунення — видаліть рядок.
+[[tool.importlinter.contracts]]
+name = "lib.config / lib.backends.*_backends / lib.custom_provider / lib.market 分层契约"
+type = "layers"
+layers = [
+    "market",
+    "video_runtime",
+    "custom_provider",
+    "backends.image_backends : backends.video_backends : backends.audio_backends : backends.text_backends",
+    "config",
+]
+containers = ["lib"]
+ignore_imports = [
+    "lib.billing.multipliers -> lib.custom_provider",
+    "lib.billing.multipliers -> lib.custom_provider.discovery_formats",
+    "lib.db.repositories.usage_repo -> lib.custom_provider",
+    "lib.db.repositories.custom_provider_repo -> lib.custom_provider",
+    "lib.db.repositories.custom_provider_repo -> lib.custom_provider.endpoints",
+    "lib.db.models.custom_provider -> lib.custom_provider",
+]
+
+[[tool.importlinter.contracts]]
+name = "内置端点查询与预填不依赖装配或端点实现"
+type = "forbidden"
+source_modules = ["lib.backends.builtin_endpoints", "lib.backends.endpoint_prefill"]
+forbidden_modules = [
+    "lib.backends.backend_assembly",
+    "lib.backends.image_backends",
+    "lib.backends.video_backends",
+    "lib.backends.audio_backends",
+    "lib.backends.text_backends",
+    "lib.custom_provider",
+]
+
+[[tool.importlinter.contracts]]
+name = "模型目录与自定义端点注册表不依赖内置装配"
+type = "forbidden"
+source_modules = ["lib.catalog.builtin_models", "lib.custom_provider.endpoints"]
+forbidden_modules = ["lib.backends.backend_assembly"]
+
+[[tool.importlinter.contracts]]
+name = "ComfyUI 端点实现不依赖声明式运行时"
+type = "forbidden"
+source_modules = ["lib.custom_provider.comfyui", "arcreel_market_core.comfyui"]
+forbidden_modules = [
+    "lib.custom_provider.declarative_backend",
+    "arcreel_market_core.endpoint_definition.validator",
+    "arcreel_market_core.endpoint_definition.template_engine",
+    "arcreel_market_core.endpoint_definition.response_extractor",
+    "arcreel_market_core.endpoint_definition.jsonpath_subset",
+]
+
+[[tool.importlinter.contracts]]
+name = "纯能力内核不依赖配置、装配、调用通道、数据库或网络"
+type = "forbidden"
+source_modules = ["lib.capabilities"]
+forbidden_modules = [
+    "lib.video_runtime", "lib.backends", "lib.config", "lib.db", "lib.generation", "lib.custom_provider", "server",
+    "sqlalchemy", "httpx", "requests", "aiohttp",
+]
+
+[[tool.importlinter.contracts]]
+name = "市场核心不依赖目录核心"
+type = "forbidden"
+source_modules = ["arcreel_market_core"]
+forbidden_modules = ["arcreel_catalog_core"]
+
+[[tool.importlinter.contracts]]
+name = "arcreel_market_core 不依赖主仓"
+type = "forbidden"
+source_modules = ["arcreel_market_core"]
+forbidden_modules = ["lib", "server"]
+
+[[tool.importlinter.contracts]]
+name = "arcreel_catalog_core 不依赖主仓"
+type = "forbidden"
+source_modules = ["arcreel_catalog_core"]
+forbidden_modules = ["lib", "server", "arcreel_market_core"]
+
+# lib.script.script_review не включено: воно має ще одну залежність від lib.script.reference_video.duration_migration
+# (узгодження тривалості для референс-відео); включення вимагало б маскування baseline, що суперечить контракту.
+# lib.script.script_references так само не включено: за проєктом воно залежить від lib.script.reference_video.text_parser —
+# серед місць розміщення імен посилань є @[назва] у тексті, і парсер для нього єдиний.
+[[tool.importlinter.contracts]]
+name = "路线中立层不依赖参考生视频子包"
+type = "forbidden"
+source_modules = [
+    "lib.script.draft_violation",
+    "lib.episode.episode_paths",
+    "lib.references.reference_catalog",
+]
+forbidden_modules = ["lib.script.reference_video"]
+
+[[tool.importlinter.contracts]]
+name = "视频请求事实不依赖参考生视频子包"
+type = "forbidden"
+source_modules = ["lib.generation.video_request_facts"]
+forbidden_modules = ["lib.script.reference_video"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "核心库不依赖服务端"
+type = "forbidden"
+source_modules = ["lib"]
+forbidden_modules = ["server"]
+
+[[tool.importlinter.contracts]]
+name = "核心库不依赖 HTTP 框架"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = ["lib"]
+forbidden_modules = ["fastapi", "starlette"]
+
+[[tool.importlinter.contracts]]
+name = "Agent 工具集声明不依赖宿主 SDK"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "server.agent_toolset.content_read",
+    "server.agent_toolset.declaration",
+    "server.agent_toolset.envelope",
+    "server.agent_toolset.episode_planning",
+    "server.agent_toolset.generation_batches",
+    "server.agent_toolset.global_asset_library",
+    "server.agent_toolset.grid_storyboards",
+    "server.agent_toolset.media_generation",
+    "server.agent_toolset.orientation",
+    "server.agent_toolset.project_assets",
+    "server.agent_toolset.project_entry",
+    "server.agent_toolset.repair_channel",
+    "server.agent_toolset.resource_versions",
+    "server.agent_toolset.script_authoring",
+    "server.agent_toolset.script_editing",
+    "server.agent_toolset.toolset",
+    "server.agent_toolset.video_review",
+    "server.agent_toolset.voice_samples",
+    "server.agent_toolset.workflow_completion",
+    "server.media_tools.assets",
+    "server.media_tools.context",
+    "server.media_tools.global_asset_library",
+    "server.media_tools.grid",
+    "server.media_tools.image_edits",
+    "server.media_tools.narration_audio",
+    "server.media_tools.project_assets",
+    "server.media_tools.resource_versions",
+    "server.media_tools.storyboards",
+    "server.media_tools.video_review",
+    "server.media_tools.videos",
+    "server.media_tools.voice_samples",
+    "server.tool_runtime",
+]
+forbidden_modules = ["mcp"]
+
+[tool.deptry]
+exclude = ["venv", "\\.venv", "\\.direnv", "\\.git", "setup\\.py", "\\.worktrees", "\\.claude/worktrees"]
+known_first_party = ["lib", "server", "alembic", "scripts", "tests"]
+
+[tool.deptry.per_rule_ignores]
+DEP002 = [
+    "aiosqlite",        # Асинхронний драйвер sqlite+aiosqlite для SQLAlchemy
+    "asyncpg",          # Асинхронний драйвер postgresql+asyncpg для SQLAlchemy
+    "python-multipart", # Бекенд Starlette для розбору multipart/form-data
+    "socksio",          # Транспортний бекенд SOCKS-проксі для httpx
+    "lxml",             # Бекенд парсера lxml / lxml-xml для BeautifulSoup
+    "pytest-testmon",   # Плагін pytest, завантажується через entry point; вибір тестів за змінами, див. docs/agents/testing.md
+]
+DEP004 = [
+    "psutil",
+    "anyio",          # Область скасування anyio, яку регресійні тести напряму використовують для httpx
+    "pytest",
+    "coverage",
+    "hypothesis",
+    "_pytest",        # Внутрішній модуль pytest; кореневий conftest перевикористовує його парсер параметрів вибору
+    "pytest_asyncio", # Плагін asyncio для pytest; у тестах напряму використовується @pytest_asyncio.fixture (правило збігається за назвою модуля)
+    "respx",
+    "blockbuster",    # Виявлення блокування event loop; джерело перехоплень для запобіжника tests/blocking_guard
+    "time_machine",   # Переведення системного годинника вперед через --perturb у scripts/e2e_record_backend.py для перевірки незалежності e2e-дублерів від дати запису
+]
+
+[tool.ruff]
+line-length = 120
+src = [".", "packages/arcreel-market-core/src", "packages/arcreel-catalog-core/src"]
+exclude = [".worktrees", ".claude/worktrees", ".agents/skills"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "I", "UP", "B", "C4", "PIE", "PT", "RET", "PERF", "RUF", "SIM", "ASYNC",
+    "TID251", "PLW1514", "S108", "S602", "S604", "S605", "S607",
+]
+ignore = ["E402", "E501", "RUF001", "RUF002", "RUF003"]
+# PLW1514 доступне лише в preview; explicit-preview-rules гарантує, що інші правила не зазнають впливу preview.
+preview = true
+explicit-preview-rules = true
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.O_NOFOLLOW".msg = "Windows 上不存在。用 getattr(os, \"<名>\", 0) 取值；不可信路径缺少 O_NOFOLLOW 时，见 docs/standards/backend.md「不可信路径缺少 `O_NOFOLLOW` 时，打开后校验文件身份」"
+"os.O_DIRECTORY".msg = "Windows 上不存在。用 getattr(os, \"<名>\", 0) 取值；不可信路径缺少 O_NOFOLLOW 时，见 docs/standards/backend.md「不可信路径缺少 `O_NOFOLLOW` 时，打开后校验文件身份」"
+"os.O_NONBLOCK".msg = "Windows 上不存在。用 getattr(os, \"<名>\", 0) 取值；不可信路径缺少 O_NOFOLLOW 时，见 docs/standards/backend.md「不可信路径缺少 `O_NOFOLLOW` 时，打开后校验文件身份」"
+"asyncio.create_subprocess_shell".msg = "命令经 shell 解析，Windows 上行为不同且有注入风险。改用 asyncio.create_subprocess_exec 并传 list 参数"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S108", "S607"]
+"packages/*/tests/**" = ["S108", "S607"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Body",
+    "fastapi.Cookie",
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Header",
+    "fastapi.Path",
+    "fastapi.Query",
+    "fastapi.Security",
+]
+
+[tool.basedpyright]
+include = ["lib", "server", "alembic", "tests", "scripts", "packages/arcreel-market-core/src", "packages/arcreel-market-core/tests", "packages/arcreel-catalog-core/src", "packages/arcreel-catalog-core/tests"]
+exclude = [
+    "**/__pycache__",
+    ".venv",
+    ".worktrees",
+    ".claude/worktrees",
+    "frontend",
+    "projects",
+    "agent_runtime_profile",
+    "vertex_keys",
+    "build",
+    "dist",
+    "alembic/versions",
+]
+venvPath = "."
+venv = ".venv"
+extraPaths = ["."]
+pythonVersion = "3.12"
+pythonPlatform = "All"
+
+typeCheckingMode = "standard"
+
+reportMissingTypeStubs = false
+reportMissingModuleSource = false
+reportUnusedCallResult = false
+reportAny = false
+reportExplicitAny = false
+reportImplicitStringConcatenation = false
+reportImportCycles = false
+reportUnnecessaryIsInstance = "warning"
+reportUnnecessaryComparison = "warning"
+reportUnnecessaryTypeIgnoreComment = "warning"
+reportUnusedImport = "warning"
+reportUnusedVariable = "warning"
+reportUnusedClass = "warning"
+reportUnusedFunction = "warning"
+# reportUnreachable дає хибні спрацювання при присвоєнні в колбеку: basedpyright не відстежує присвоєння всередині колбеків,
+# тому `x: T | None = None` з `nonlocal` призводить до того, що зовнішня перевірка на None вважається завжди істинною, а наступна гілка — недосяжною.
+# Для таких попереджень використовуйте одноелементний список як поштову скриньку (`box: list[T] = []`, append у колбеку, читання box[0] зовні), не видаляйте гілку і не додавайте коментар ігнорування.
+reportUnreachable = "warning"
+reportDeprecated = "warning"
+
+reportGeneralTypeIssues = "error"
+reportOptionalSubscript = "error"
+reportOptionalMemberAccess = "error"
+reportOptionalCall = "error"
+reportOptionalIterable = "error"
+reportOptionalContextManager = "error"
+reportOptionalOperand = "error"
+reportTypedDictNotRequiredAccess = "error"
+reportPrivateImportUsage = "error"
+reportInvalidTypeForm = "error"
+reportInvalidTypeArguments = "error"
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportPrivateUsage = "none"
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownVariableType = "none"
+reportArgumentType = "none"
+reportAttributeAccessIssue = "none"
+reportOptionalSubscript = "none"
+reportOptionalMemberAccess = "none"
+reportOptionalIterable = "none"
+reportOperatorIssue = "none"
+reportOptionalCall = "none"
+
+[[tool.basedpyright.executionEnvironments]]
+root = "packages/arcreel-market-core/tests"
+extraPaths = ["packages/arcreel-market-core/tests"]
+reportPrivateUsage = "none"
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownVariableType = "none"
+reportArgumentType = "none"
+reportAttributeAccessIssue = "none"
+reportOptionalSubscript = "none"
+reportOptionalMemberAccess = "none"
+reportOptionalIterable = "none"
+reportOperatorIssue = "none"
+reportOptionalCall = "none"
+
+[[tool.basedpyright.executionEnvironments]]
+root = "packages/arcreel-catalog-core/tests"
+extraPaths = ["packages/arcreel-catalog-core/tests"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "alembic"
+# Символи на кшталт `from alembic import context` у шаблонах alembic ін’єктуються під час виконання і статично не розв’язуються, тому для цієї області перевірка не застосовується
+reportMissingImports = "none"
+
+[[tool.basedpyright.executionEnvironments]]
+root = "scripts"
+reportArgumentType = "none"
+reportReturnType = "none"
+reportAssignmentType = "none"
+reportOptionalMemberAccess = "none"
+reportOptionalSubscript = "none"
+reportOptionalCall = "none"
+reportOptionalOperand = "none"
+reportOptionalIterable = "none"
+reportOperatorIssue = "none"
+reportAttributeAccessIssue = "none"
+reportPossiblyUnboundVariable = "none"
+reportGeneralTypeIssues = "none"
+reportCallIssue = "none"
+reportIndexIssue = "none"
+reportMissingImports = "none"
