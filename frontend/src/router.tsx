@@ -35,6 +35,7 @@ import { lazyNamed } from "@/utils/lazy-component";
 import {
   ROUTE_APP,
   ROUTE_APP_ASSETS,
+  ROUTE_APP_DOCS,
   ROUTE_APP_PROJECTS,
   ROUTE_APP_SETTINGS,
   WORKSPACE_ROUTE_FILES,
@@ -49,6 +50,7 @@ const ProjectSettingsPage = lazyNamed(
   "ProjectSettingsPage",
 );
 const AssetLibraryPage = lazyNamed(() => import("@/components/pages/AssetLibraryPage"), "AssetLibraryPage");
+const DocsPage = lazyNamed(() => import("@/components/pages/DocsPage"), "DocsPage");
 const OnboardingTour = lazyNamed(() => import("@/onboarding/OnboardingTour"), "OnboardingTour");
 
 function ReturnToTracker() {
@@ -274,6 +276,12 @@ export function AppRoutes() {
           <Route path={ROUTE_APP_ASSETS}>
             <AuthGuard>
               <AssetLibraryPage />
+            </AuthGuard>
+          </Route>
+
+          <Route path={ROUTE_APP_DOCS}>
+            <AuthGuard>
+              <DocsPage />
             </AuthGuard>
           </Route>
 

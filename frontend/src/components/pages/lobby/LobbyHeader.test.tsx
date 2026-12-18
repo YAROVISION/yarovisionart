@@ -5,7 +5,6 @@ import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import { LobbyHeader } from "@/components/pages/lobby/LobbyHeader";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { BRAND } from "@/branding";
 import i18n from "@/i18n";
 import { useConfigStatusStore } from "@/stores/config-status-store";
 
@@ -38,16 +37,15 @@ describe("LobbyHeader", () => {
     }
   });
 
-  it("renders the documentation external link immediately to the left of Settings with tooltip", async () => {
+  it("renders the internal documentation link immediately to the left of Settings with tooltip", async () => {
     const user = userEvent.setup();
     renderLobbyHeader();
 
     const docsLink = screen.getByRole("link", { name: "使用文档" });
     const settingsLink = screen.getByRole("link", { name: "设置" });
 
-    expect(docsLink).toHaveAttribute("href", `${BRAND.docsUrl}/`);
-    expect(docsLink).toHaveAttribute("target", "_blank");
-    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(docsLink).toHaveAttribute("href", "/app/docs");
+    expect(docsLink).not.toHaveAttribute("target", "_blank");
 
     await user.hover(docsLink);
     await waitFor(() => {
@@ -63,13 +61,12 @@ describe("LobbyHeader", () => {
     ["en", "Documentation"],
     ["vi", "Tài liệu hướng dẫn"],
     ["ru", "Документация"],
-  ] as const)("points the documentation link to /en/ when UI language is %s", async (lang, label) => {
+  ] as const)("keeps the documentation link internal when UI language is %s", async (lang, label) => {
     await i18n.changeLanguage(lang);
     renderLobbyHeader();
 
     const docsLink = screen.getByRole("link", { name: label });
-    expect(docsLink).toHaveAttribute("href", `${BRAND.docsUrl}/en/`);
-    expect(docsLink).toHaveAttribute("target", "_blank");
-    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(docsLink).toHaveAttribute("href", "/app/docs");
+    expect(docsLink).not.toHaveAttribute("target", "_blank");
   });
 });

@@ -6,7 +6,6 @@ import { memoryLocation } from "wouter/memory-location";
 import { GlobalHeader } from "@/components/layout/GlobalHeader";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { API } from "@/api";
-import { BRAND } from "@/branding";
 import i18n from "@/i18n";
 import { useAppStore } from "@/stores/app-store";
 import { useAssistantStore } from "@/stores/assistant-store";
@@ -245,7 +244,7 @@ describe("GlobalHeader", () => {
     expect(screen.getByRole("link", { name: "项目" })).toHaveAttribute("href", "/app/projects");
   });
 
-  it("renders the documentation external link immediately to the left of global settings with tooltip", async () => {
+  it("renders the internal documentation link immediately to the left of global settings with tooltip", async () => {
     const user = userEvent.setup();
     useProjectsStore.setState({ currentProjectName: "real-project" });
 
@@ -254,9 +253,8 @@ describe("GlobalHeader", () => {
     const docsLink = screen.getByRole("link", { name: "使用文档" });
     const settingsLink = screen.getByRole("link", { name: "全局设置" });
 
-    expect(docsLink).toHaveAttribute("href", `${BRAND.docsUrl}/`);
-    expect(docsLink).toHaveAttribute("target", "_blank");
-    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(docsLink).toHaveAttribute("href", "/app/docs");
+    expect(docsLink).not.toHaveAttribute("target", "_blank");
 
     await user.hover(docsLink);
     await waitFor(() => {
@@ -272,16 +270,15 @@ describe("GlobalHeader", () => {
     ["en", "Documentation"],
     ["vi", "Tài liệu hướng dẫn"],
     ["ru", "Документация"],
-  ] as const)("points the header documentation link to /en/ when UI language is %s", async (lang, label) => {
+  ] as const)("keeps the header documentation link internal when UI language is %s", async (lang, label) => {
     await i18n.changeLanguage(lang);
     useProjectsStore.setState({ currentProjectName: "real-project" });
 
     renderHeader();
 
     const docsLink = screen.getByRole("link", { name: label });
-    expect(docsLink).toHaveAttribute("href", `${BRAND.docsUrl}/en/`);
-    expect(docsLink).toHaveAttribute("target", "_blank");
-    expect(docsLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(docsLink).toHaveAttribute("href", "/app/docs");
+    expect(docsLink).not.toHaveAttribute("target", "_blank");
   });
 
   it("shows an error toast when exporting fails", async () => {

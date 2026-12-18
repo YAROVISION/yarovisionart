@@ -3,6 +3,7 @@ export const ROUTE_APP = "/app";
 export const ROUTE_APP_PROJECTS = "/app/projects";
 export const ROUTE_APP_SETTINGS = "/app/settings";
 export const ROUTE_APP_ASSETS = "/app/assets";
+export const ROUTE_APP_DOCS = "/app/docs";
 
 export const SETTINGS_SECTIONS = [
   "providers",
@@ -72,7 +73,7 @@ export function endpointSettingsPath(endpointKey?: string, options: { fromCustom
   return settingsSectionPath("endpoints", params);
 }
 
-export const APP_TOP_LEVEL_ROUTES = [ROUTE_APP, ROUTE_APP_PROJECTS, ROUTE_APP_SETTINGS, ROUTE_APP_ASSETS] as const;
+export const APP_TOP_LEVEL_ROUTES = [ROUTE_APP, ROUTE_APP_PROJECTS, ROUTE_APP_SETTINGS, ROUTE_APP_ASSETS, ROUTE_APP_DOCS] as const;
 
 export const WORKSPACE_ROUTE_SETTINGS = "settings";
 

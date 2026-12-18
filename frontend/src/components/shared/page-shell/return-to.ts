@@ -4,6 +4,7 @@ import { useLocation, useSearch } from "wouter";
 import {
   ROUTE_APP,
   ROUTE_APP_ASSETS,
+  ROUTE_APP_DOCS,
   ROUTE_APP_PROJECTS,
   ROUTE_APP_SETTINGS,
   WORKSPACE_ROUTE_FILES,
@@ -15,7 +16,7 @@ import { DEMO_PROJECT_NAME } from "@/onboarding/demo-project";
 const RETURN_TO_KEY = "arcreel:returnTo";
 const WORKSPACE_RETURN_TO_KEY = "arcreel:workspaceReturnTo";
 
-const RETURN_TO_PAGES = [ROUTE_APP_SETTINGS, ROUTE_APP_ASSETS];
+const RETURN_TO_PAGES = [ROUTE_APP_SETTINGS, ROUTE_APP_ASSETS, ROUTE_APP_DOCS];
 
 const REDIRECT_ONLY_PATHS = [`${ROUTE_APP_PROJECTS}/${DEMO_PROJECT_NAME}/${WORKSPACE_ROUTE_SETTINGS}`];
 
