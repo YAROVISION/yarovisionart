@@ -1,30 +1,30 @@
-# Security Policy
+# Політика безпеки
 
-## Supported versions
+## Підтримувані версії
 
-YV Art provides security fixes for the latest release and the current `main` branch. Older releases do not receive guaranteed backports; users should upgrade before requesting a security fix.
+YV Art надає виправлення безпеки для останнього релізу та поточної гілки `main`. Для старіших релізів зворотне перенесення виправлень не гарантується; перед запитом виправлення безпеки оновіться до актуальної версії.
 
-## Supported deployment boundary
+## Підтримувані межі розгортання
 
-YV Art currently supports:
+Наразі YV Art підтримує:
 
-- local deployments used by one trusted operator; and
-- private remote deployments used by one trusted operator, with authentication enabled and transport protected by TLS, a VPN, or a secure tunnel.
+- локальні розгортання, якими користується один довірений оператор;
+- приватні віддалені розгортання, якими користується один довірений оператор, з увімкненою автентифікацією та транспортом, захищеним TLS, VPN або захищеним тунелем.
 
-Direct Internet exposure is not currently supported. Instances shared by mutually untrusted users are also unsupported because YV Art does not provide tenant isolation, role-based access control, or per-user project authorization.
+Пряме відкриття в публічний Інтернет наразі не підтримується. Інстанси, які спільно використовують взаємно недовірені користувачі, також не підтримуються, оскільки YV Art не забезпечує ізоляції орендарів (tenant isolation), рольового керування доступом (RBAC) або авторизації проєктів на рівні окремих користувачів.
 
-Setting `AUTH_ENABLED=false` removes login and token checks. Use it only when an independent network boundary confines the service to a trusted local environment.
+Параметр `AUTH_ENABLED=false` вимикає перевірку входу та токенів. Використовуйте його лише тоді, коли незалежна мережева межа обмежує сервіс довіреним локальним середовищем.
 
-See the [security threat model](docs/security/threat-model.md) for the complete trust boundaries, assumptions, and reassessment triggers.
+Повний опис меж довіри, припущень і тригерів перегляду див. у [моделі загроз безпеки](docs/security/threat-model.md).
 
-## Reporting a vulnerability
+## Повідомлення про вразливість
 
-Report suspected vulnerabilities through [GitHub Private Vulnerability Reporting](https://github.com/ArcReel/ArcReel/security/advisories/new). Include the affected version or commit, prerequisites, impact, and a minimal reproducer when possible.
+Повідомляйте про підозрювані вразливості через [GitHub Private Vulnerability Reporting](https://github.com/YAROVISION/yarovisionart/security/advisories/new). За можливості вкажіть уражену версію або коміт, передумови, вплив і мінімальний спосіб відтворення.
 
-Do not disclose an unresolved vulnerability through a public issue, discussion, chat group, support channel, or pull request.
+Не розголошуйте невиправлену вразливість у публічних issue, обговореннях, чатах, каналах підтримки чи pull request.
 
-## Response and coordinated disclosure
+## Реагування та узгоджене розкриття
 
-The maintainers do not promise a fixed response or remediation service level. Reports are assessed individually, and the reporter and maintainers coordinate severity, remediation, and disclosure timing.
+Мейнтейнери не гарантують фіксованого часу відповіді чи усунення. Кожне повідомлення оцінюється індивідуально, а автор звіту й мейнтейнери узгоджують критичність, спосіб виправлення та терміни публікації.
 
-Keep the report private until a fix is released or a disclosure date is agreed. If a prompt fix is not practical, the maintainers and reporter will coordinate an appropriate disclosure scope and schedule.
+Зберігайте інформацію приватною до виходу виправлення або узгодженої дати розкриття. Якщо швидке виправлення неможливе, мейнтейнери та автор звіту узгоджують відповідний обсяг і графік розкриття.
